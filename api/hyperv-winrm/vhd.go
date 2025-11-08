@@ -3,10 +3,12 @@ package hyperv_winrm
 import (
 	"context"
 	"encoding/json"
-	"text/template"
-	"time"
+	"fmt"
 	"log"
 	"strings"
+	"text/template"
+	"time"
+
 	"github.com/taliesins/terraform-provider-hyperv/api"
 )
 
@@ -321,26 +323,82 @@ type resizeVhdArgs struct {
 
 var resizeVhdTemplate = template.Must(template.New("ResizeVhd").Parse(`
 $ErrorActionPreference = 'Stop'
-for ($i=0; $i -lt 20; $i++) {
-	try {
-		$vhd = Get-VHD -Path '{{.Path}}'
-		if ($vhd.Size -ne {{.Size}}){
-			Resize-VHD -Path '{{.Path}}' -SizeBytes {{.Size}}
-		}
-	} catch {
-		write-host "Error resizing VHD: $($_.Exception.Message)" 
-		sleep -second 10
-	}
+$vhd = Get-VHD -Path '{{.Path}}'
+if ($vhd.Size -ne {{.Size}}){
+	Resize-VHD -Path '{{.Path}}' -SizeBytes {{.Size}}
 }
 `))
 
+const (
+	resizeVHDCheckInterval = 5 * time.Second // Interval between resize verification checks
+	resizeVHDMaxWaitTime   = 5 * time.Minute // Maximum time to wait for resize to complete
+)
+
 func (c *ClientConfig) ResizeVhd(ctx context.Context, path string, size uint64) (err error) {
+	// Execute the resize command
 	err = c.WinRmClient.RunFireAndForgetScript(ctx, resizeVhdTemplate, resizeVhdArgs{
 		Path: path,
 		Size: size,
 	})
 
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Wait for the resize to be fully applied
+	startTime := time.Now()
+	for {
+		// Check for context cancellation
+		select {
+		case <-ctx.Done():
+			log.Printf("[ERROR] ResizeVHD cancelled by context for path: %s", path)
+			return ctx.Err()
+		default:
+		}
+
+		// Get the current VHD information to verify size
+		vhd, checkErr := c.GetVhd(ctx, path)
+
+		if checkErr != nil {
+			// Check if the error is a ResourceBusy error (VHD might be in use during resize)
+			if strings.Contains(checkErr.Error(), getVHDErrorMessage) {
+				elapsedTime := time.Since(startTime)
+
+				// If we've waited too long, return an error
+				if elapsedTime > resizeVHDMaxWaitTime {
+					log.Printf("[ERROR] ResizeVHD timed out after %s: %s", elapsedTime, checkErr.Error())
+					return fmt.Errorf("VHD resize verification timed out after %s for path: %s", elapsedTime, path)
+				}
+
+				// Log a warning and wait before checking again
+				log.Printf("[WARN] ResizeVHD verification failed (VHD busy): %s. Waiting %s before retrying... (elapsed: %s)", checkErr.Error(), resizeVHDCheckInterval, elapsedTime)
+				time.Sleep(resizeVHDCheckInterval)
+				continue
+			}
+
+			// If it's a different error, log and return it
+			log.Printf("[ERROR] Failed to verify VHD resize for path %s: %s", path, checkErr.Error())
+			return checkErr
+		}
+
+		// Check if resize is complete (size matches expected size)
+		if vhd.Size == size {
+			log.Printf("[INFO] VHD successfully resized to %d bytes: %s", size, path)
+			return nil
+		}
+
+		// Check if we've exceeded the maximum wait time
+		elapsedTime := time.Since(startTime)
+		if elapsedTime > resizeVHDMaxWaitTime {
+			err := fmt.Errorf("VHD resize timed out after %s for path: %s (current size: %d, expected: %d)", elapsedTime, path, vhd.Size, size)
+			log.Printf("[ERROR] %s", err.Error())
+			return err
+		}
+
+		// Log progress and wait before checking again
+		log.Printf("[WARN] VHD size not yet updated: %s (current: %d, expected: %d). Waiting %s before retrying... (elapsed: %s)", path, vhd.Size, size, resizeVHDCheckInterval, elapsedTime)
+		time.Sleep(resizeVHDCheckInterval)
+	}
 }
 
 type getVhdArgs struct {
@@ -382,47 +440,55 @@ if ($vhdObject){
 `))
 
 const (
-    getVHDErrorMessage = "ObjectInUse"
-    checkInterval      = 10 * time.Second // Interval between status checks
-    maxWaitTime        = 5 * time.Minute  // Maximum time to wait for the disk to be ready
+	getVHDErrorMessage = "ObjectInUse"
+	checkInterval      = 10 * time.Second // Interval between status checks
+	maxWaitTime        = 5 * time.Minute  // Maximum time to wait for the disk to be ready
 )
 
 // GetVhd retrieves information about a VHD, waiting until the disk is fully created or the timeout is reached
 func (c *ClientConfig) GetVhd(ctx context.Context, path string) (result api.Vhd, err error) {
-    startTime := time.Now()
+	startTime := time.Now()
 
-    for {
-        // Attempt to retrieve the VHD information
-        err = c.WinRmClient.RunScriptWithResult(ctx, getVhdTemplate, getVhdArgs{
-            Path: path,
-        }, &result)
+	for {
+		// Check for context cancellation
+		select {
+		case <-ctx.Done():
+			log.Printf("[ERROR] GetVHD cancelled by context for path: %s", path)
+			return result, ctx.Err()
+		default:
+		}
 
-        // If no error, the disk is ready
-        if err == nil {
-            log.Printf("[INFO] GetVHD succeeded for path: %s", path)
-            return result, nil
-        }
+		// Attempt to retrieve the VHD information
+		err = c.WinRmClient.RunScriptWithResult(ctx, getVhdTemplate, getVhdArgs{
+			Path: path,
+		}, &result)
 
-        // Check if the error is a ResourceBusy error
-        if strings.Contains(err.Error(), getVHDErrorMessage) {
-            elapsedTime := time.Since(startTime)
+		// If no error, the disk is ready
+		if err == nil {
+			log.Printf("[INFO] GetVHD succeeded for path: %s", path)
+			return result, nil
+		}
 
-            // If we've waited too long, return an error
-            if elapsedTime > maxWaitTime {
-                log.Printf("[ERROR] GetVHD timed out after %s: %s", elapsedTime, err.Error())
-                return result, err
-            }
+		// Check if the error is a ResourceBusy error
+		if strings.Contains(err.Error(), getVHDErrorMessage) {
+			elapsedTime := time.Since(startTime)
 
-            // Log a warning and wait before checking again
-            log.Printf("[WARN] GetVHD failed: %s. Waiting %s before retrying...", err.Error(), checkInterval)
-            time.Sleep(checkInterval)
-            continue
-        }
+			// If we've waited too long, return an error
+			if elapsedTime > maxWaitTime {
+				log.Printf("[ERROR] GetVHD timed out after %s: %s", elapsedTime, err.Error())
+				return result, err
+			}
 
-        // If the error is not ResourceBusy, return the error immediately
-        log.Printf("[ERROR] GetVHD failed with unexpected error: %s", err.Error())
-        return result, err
-    }
+			// Log a warning and wait before checking again
+			log.Printf("[WARN] GetVHD failed: %s. Waiting %s before retrying...", err.Error(), checkInterval)
+			time.Sleep(checkInterval)
+			continue
+		}
+
+		// If the error is not ResourceBusy, return the error immediately
+		log.Printf("[ERROR] GetVHD failed with unexpected error: %s", err.Error())
+		return result, err
+	}
 }
 
 type deleteVhdArgs struct {
@@ -441,10 +507,57 @@ Get-ChildItem -Path $targetDirectory |?{$_.BaseName.StartsWith($targetName)} | %
 }
 `))
 
+const (
+	deleteVHDCheckInterval = 5 * time.Second // Interval between deletion checks
+	deleteVHDMaxWaitTime   = 2 * time.Minute // Maximum time to wait for deletion to complete
+)
+
 func (c *ClientConfig) DeleteVhd(ctx context.Context, path string) (err error) {
+	// Execute the deletion command
 	err = c.WinRmClient.RunFireAndForgetScript(ctx, deleteVhdTemplate, deleteVhdArgs{
 		Path: path,
 	})
 
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Wait for the file to be fully deleted
+	startTime := time.Now()
+	for {
+		// Check for context cancellation
+		select {
+		case <-ctx.Done():
+			log.Printf("[ERROR] DeleteVHD cancelled by context for path: %s", path)
+			return ctx.Err()
+		default:
+		}
+
+		// Check if the file still exists
+		existsResult, checkErr := c.VhdExists(ctx, path)
+
+		if checkErr != nil {
+			// If we can't check existence, log and return the error
+			log.Printf("[ERROR] Failed to verify VHD deletion for path %s: %s", path, checkErr.Error())
+			return checkErr
+		}
+
+		// If file no longer exists, deletion is complete
+		if !existsResult.Exists {
+			log.Printf("[INFO] VHD successfully deleted: %s", path)
+			return nil
+		}
+
+		// Check if we've exceeded the maximum wait time
+		elapsedTime := time.Since(startTime)
+		if elapsedTime > deleteVHDMaxWaitTime {
+			err := fmt.Errorf("VHD deletion timed out after %s for path: %s", elapsedTime, path)
+			log.Printf("[ERROR] %s", err.Error())
+			return err
+		}
+
+		// Log progress and wait before checking again
+		log.Printf("[WARN] VHD still exists after delete command: %s. Waiting %s before retrying... (elapsed: %s)", path, deleteVHDCheckInterval, elapsedTime)
+		time.Sleep(deleteVHDCheckInterval)
+	}
 }

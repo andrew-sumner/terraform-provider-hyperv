@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cat:*)",
+      "Bash(dir /b /s D:DevelopmentGitIaCterraform-provider-hypervapi*.go)",
+      "Bash(findstr:*)",
+      "Bash(go test:*)",
+      "Bash(go run:*)",
+      "Bash(go help:*)",
+      "Bash(go build:*)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}
